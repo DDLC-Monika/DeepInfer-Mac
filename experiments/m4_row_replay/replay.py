@@ -48,10 +48,13 @@ def one_call(attn, q, w, v, keys):
     return [np.array(a, copy=True) for a in arrays], info
 
 
-def measure(path, source, reps):
+def measure(path, source, reps, prefix=None):
     with np.load(path, allow_pickle=False) as data:
         q, w, keys = [mx.array(data[k]).view(mx.bfloat16) for k in ("q", "w", "keys")]
         v, truth = mx.array(data["visible"], mx.int32), data["topk"].copy()
+    if prefix is not None:
+        # Preserve the original history and ground truth for each selected query.
+        q, w, v, truth = q[:prefix], w[:prefix], v[:prefix], truth[:prefix]
     mx.eval(q, w, v, keys)
     cfg = SimpleNamespace(index_topk=512, index_n_heads=32, index_head_dim=128,
                           candidate_block_size=8, candidate_topk_blocks=2048)
@@ -59,7 +62,7 @@ def measure(path, source, reps):
     modes = ["block", "row"]
     if source and int(v[-1].item()) % 32 == 0:
         modes.append("block_first")
-    if len(q) * len(keys) < 5_000_000:
+    if len(q) * len(keys) < 6_000_000:
         modes.append("default")
     samples = defaultdict(list)
     ref = None
@@ -72,6 +75,8 @@ def measure(path, source, reps):
                 ref = values
             info["capture_id_mismatches"] = int(np.count_nonzero(values[0] != truth))
             info["block_mismatches"] = [int(np.count_nonzero(a != b)) for a, b in zip(values, ref, strict=True)]
+            if mode == "row" and info["path"] != ["m4_row_topk"]:
+                raise RuntimeError(("row path missed", path.name, len(q), source, info["path"]))
             if info["capture_id_mismatches"] or any(info["block_mismatches"]):
                 raise RuntimeError((path.name, source, mode, info))
             if i >= 0:
@@ -99,6 +104,8 @@ if __name__ == "__main__":
     mx.set_cache_limit(192 << 20)
     with TemporaryDirectory() as tmp:
         unpack(Path("paper/logs/night18/captures"), Path(tmp))
-        for name in (FILES[::-1] if args.reverse else FILES):
+        cases = [(name, None) for name in FILES]
+        cases += [(FILES[-1], length) for length in (17, 33, 63, 131, 255)]
+        for name, prefix in (cases[::-1] if args.reverse else cases):
             for dual in ((True, False) if args.reverse else (False, True)):
-                measure(Path(tmp) / (name + ".npz"), dual, args.reps)
+                measure(Path(tmp) / (name + ".npz"), dual, args.reps, prefix)
