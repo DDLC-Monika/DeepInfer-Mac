@@ -1,4 +1,4 @@
-"""Replay both outputs of the row queue. Use with a checkout including the opt-in patch."""
+"""Compare ordered IDs and timing to stock tiled dispatch and the low-memory block path."""
 
 import argparse
 from collections import defaultdict
@@ -59,25 +59,24 @@ def measure(path, source, reps, prefix=None):
     cfg = SimpleNamespace(index_topk=512, index_n_heads=32, index_head_dim=128,
                           candidate_block_size=8, candidate_topk_blocks=2048)
     attn = SimpleNamespace(a=cfg, uses_candidates=False, is_candidate_source=source)
-    modes = ["block", "row"]
+    modes = ["default", "row", "block"]
     if source and int(v[-1].item()) % 32 == 0:
         modes.append("block_first")
-    if len(q) * len(keys) < 6_000_000:
-        modes.append("default")
     samples = defaultdict(list)
     ref = None
     for i in range(-1, reps):
-        for mode in (modes if i % 2 else modes[::-1]):
+        for mode in (modes if i < 0 or i % 2 == 0 else modes[::-1]):
             configure(mode)
             values, info = one_call(attn, q, w, v, keys)
             if ref is None:
-                assert mode == "block"
+                assert mode == "default" and info["path"] == ["tiled"]
                 ref = values
             info["capture_id_mismatches"] = int(np.count_nonzero(values[0] != truth))
-            info["block_mismatches"] = [int(np.count_nonzero(a != b)) for a, b in zip(values, ref, strict=True)]
-            if mode == "row" and info["path"] != ["m4_row_topk"]:
-                raise RuntimeError(("row path missed", path.name, len(q), source, info["path"]))
-            if info["capture_id_mismatches"] or any(info["block_mismatches"]):
+            info["tiled_mismatches"] = [int(np.count_nonzero(a != b)) for a, b in zip(values, ref, strict=True)]
+            expected = dict(row="m4_row_topk", default="tiled", block="block", block_first="l20_block_first")
+            if info["path"] != [expected[mode]]:
+                raise RuntimeError(("unexpected dispatch", path.name, len(q), source, info["path"]))
+            if info["capture_id_mismatches"] or any(info["tiled_mismatches"]):
                 raise RuntimeError((path.name, source, mode, info))
             if i >= 0:
                 samples[mode].append(info)
@@ -92,7 +91,7 @@ def measure(path, source, reps, prefix=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reps", type=int, default=6)
+    parser.add_argument("--reps", type=int, default=8)
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
     if args.reps < 2 or args.reps % 2:

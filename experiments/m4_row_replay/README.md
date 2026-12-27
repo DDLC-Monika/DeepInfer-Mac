@@ -1,33 +1,43 @@
-# Base M4 row selection replay
+# Base M4 row selection against the default tiled scorer
 
-This branch contains patch `e740b37` against `cfabcb3`, the driver and two raw logs. Each log holds 50 groups of six timed calls. To verify the dispatch paths, ID mismatch counters, per-trial allocation arithmetic and reported medians, run the following from the root of this branch.
+Patch [bcc474b](https://github.com/DDLC-Monika/DeepInfer-Mac/commit/bcc474bebd77c9230db96c0ffeac735d9456ed28) merges d76d7e3. See the [review reproducer](https://github.com/haoruilee/DeepInfer-Mac/pull/42#pullrequestreview-6522610985). On the earlier patch e740b37, the 16-row examples at 16,385 and 131,073 keys both lost ID 511 in all rows. The default scored the final key as zero. Both the old row scorer and its block reference returned BF16 bits 0x3280. The queue now scores the final incomplete SLC slab once with the original MLX geometry before slicing by row. Only complete SLC slabs go through the existing fused kernel. The prior [measurements](https://github.com/DDLC-Monika/DeepInfer-Mac/tree/2007325623511135fb9b7cbc25ed2d0acf032b78/experiments/m4_row_replay) used a different patch and comparator.
 
-```sh
-python3 experiments/m4_row_replay/summarize.py experiments/m4_row_replay/{a,b}.jsonl
-```
+## Reproduce
 
-## Reproduce on Apple M4
-
-Use a fresh environment without a separate installation of this package or any `DEEPINFER_*` overrides. The measurements used Apple M4 (10 GPU cores), 24 GiB unified memory, internal SSD, macOS 26.5.1, Python 3.12.15, MLX 0.32.4 and NumPy 2.5.4. The driver sets the MLX cache limit to 192 MiB. The commands below load the indexer and its dependencies without importing the full engine.
+Run these commands from this branch's root. Use a fresh environment without an installed copy of DeepInfer-Mac and with all DEEPINFER_* overrides unset. The system used a base Apple M4 with 10 GPU cores, 24 GiB unified memory, macOS 26.5.1, Python 3.12.15, MLX 0.32.4 and NumPy 2.5.4. The script caps the MLX allocator cache at 192 MiB. The largest default calls need about 4.1 GiB of additional active MLX allocation.
 
 ```sh
 isolate=$(mktemp -d)
-mkdir -p "$isolate/deepinfer_mac/model"
-cp deepinfer_mac/model/{flash_indexer_mlx,ops,_m5_exact_tiles,packed_kv,model}.py "$isolate/deepinfer_mac/model/"
+mkdir -p "$isolate/deepinfer_mac/model" "$isolate/tests"
+for module in flash_indexer_mlx ops _m5_exact_tiles packed_kv model
+do
+  cp "deepinfer_mac/model/$module.py" "$isolate/deepinfer_mac/model/"
+done
 cp experiments/unpack_frontier_captures.py "$isolate/"
-PYTHONPATH="$isolate" python experiments/m4_row_replay/replay.py > run-a.jsonl
-PYTHONPATH="$isolate" python experiments/m4_row_replay/replay.py --reverse > run-b.jsonl
-python experiments/m4_row_replay/summarize.py run-a.jsonl run-b.jsonl
+cp tests/test_m4_row_topk.py tests/test_m4_max_dense.py tests/test_m4_radix_split.py tests/test_flash_indexer.py "$isolate/tests/"
+export PYTHONPATH="$isolate"
+dir=experiments/m4_row_replay
+python -m pytest -q "$isolate/tests" -k 'not distributed_index_topk and not yoco_skipped_source'
+python "$dir/edges.py"
+python "$dir/replay.py" > run-a.jsonl
+python "$dir/replay.py" --reverse > run-b.jsonl
+python "$dir/summarize.py" run-a.jsonl run-b.jsonl
 ```
 
-Use bash or zsh for brace expansion. The captures under `paper/logs/night18/captures` must be present. The original [aligned-only patch logs](https://github.com/DDLC-Monika/DeepInfer-Mac/tree/75d17bb2411f08ae57f583fa49c8024768020c24/experiments/m4_row_replay) are preserved separately.
+To check the attached logs without running MLX, use `python3 experiments/m4_row_replay/summarize.py experiments/m4_row_replay/a.jsonl experiments/m4_row_replay/b.jsonl`. Each cell in its output gives median milliseconds and maximum added MiB, separated by a slash, for process A and process B.
 
-## What is compared
+## Evidence
 
-* Five Layer 2 captures run unchanged. Five more cases take the first 17, 33, 63, 131 and 255 queries from the 524288 capture. Each prefix retains the original keys, per-row visibility, query weights and archived Top-512 for the selected rows.
-* Every trial compares the ordered token IDs with the archive and the existing block implementation. Dual-output runs feed the same Layer 2 inputs into the candidate-source interface and compare all 2,048 block IDs per row against the block implementation. There is no independent Layer 20 block oracle in these captures.
-* Each process warms each arm once and alternates arm order. Process B reverses the case order and the order of output configurations. The primary comparison uses the low-memory block arm. Default tiled scoring runs for inputs with fewer than six million query-key pairs before trimming. The block-first arm runs on aligned dual-output cases.
-* Timing covers `run_flash_indexer` through synchronization of all returned IDs. It excludes unpacking, host conversion and checks. Added MiB is the peak increase over active MLX bytes at entry. Deferred frees can change this number. These measurements cover only the indexer.
-* The 255-row prefix reduced maximum added memory for two outputs from 401.2 to 59.1 MiB across the runs. The effect varies with the input. At 33 rows it grew from 18.9 to 19.3 MiB. For the full 256-row 524288 dual-output capture, block-first used 27.0 MiB and the row path used 41.1 MiB.
+Five existing layer 2 captures and five query prefixes of the longest capture were each replayed with and without candidate blocks. Every case begins with one untimed invocation per method. Eight timed rounds alternate the order of the methods. The second process reverses the case and output order. Each invocation runs the complete indexer and materializes all requested IDs. Input reconstruction, transfers to NumPy, comparisons and log writing are excluded from the timers. Peak added memory subtracts the active allocation at the call boundary from MLX's peak. It includes temporary buffers and may vary with deferred release.
 
-OpenAI Codex implemented the change, ran the measurements and prepared the report at the account owner's request.
+All 1,024 timed invocations produced the archived ordered token IDs. Both token and candidate outputs, when requested, matched the first default tiled call of the same case. Dual runs use the same layer 2 inputs with the candidate-source interface. These are isolated indexer results. They do not measure end-to-end throughput or the full model. The isolated suite passed 95 cases. The two excluded tests need an external model or a distributed test setup. An additional 49 tail widths in edges.py passed on the same M4, including 0, 1 and 16,383. The widths cover the complete range of remainders modulo 32 and a selection of larger tails.
+
+| Comparator | Lower row median | Median time saved across case medians |
+| --- | --- | --- |
+| Stock tiled | 40 of 40 | 34.96% |
+| Low-memory block | 39 of 40 | 15.84% |
+| Block-first on eligible dual cases | 8 of 8 | 8.80% |
+
+At 256 × 16,512 tokens, process A took 16.55 ms vs 16.06 ms for block. For 256 × 262,272 with both outputs, block-first used less additional active MLX memory at 27.03 MiB vs up to 137.75 MiB. Concatenating the tail has a cost. The row path stays opt-in.
+
+OpenAI Codex implemented and tested the patch and prepared the results at the account owner's request.
